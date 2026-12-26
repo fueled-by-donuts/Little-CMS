@@ -786,7 +786,10 @@ Error:
 
     if (DataSetIn == NULL && DataSetOut == NULL) {
 
-        _cmsPipelineSetOptimizationParameters(Dest, (_cmsPipelineEval16Fn) DataCLUT->Params->Interpolation.Lerp16, DataCLUT->Params, NULL, NULL);
+        // On 8 bits and no cache there is a faster way
+        if (!((*dwFlags & cmsFLAGS_NOCACHE) && _cmsFormatterIs8bit(*InputFormat) && _cmsFormatterIs8bit(*OutputFormat) &&
+              _cmsSetEval4Bytes(Dest, DataCLUT->Params)))
+            _cmsPipelineSetOptimizationParameters(Dest, (_cmsPipelineEval16Fn) DataCLUT->Params->Interpolation.Lerp16, DataCLUT->Params, NULL, NULL);
     }
     else {
 

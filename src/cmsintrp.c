@@ -956,6 +956,120 @@ void Eval4Inputs(CMSREGISTER const cmsUInt16Number Input[],
 }
 
 
+// Same as Eval4Inputs(), for many pixels of 4 bytes on input and 3 bytes on output. Bytes have only 256 possible positions
+// on each axis, so all of them are precomputed.
+typedef struct {
+
+    cmsContext ContextID;
+
+    const cmsInterpParams* Params;
+
+    cmsUInt32Number Node[4][256];   // Offset of the node
+    cmsUInt64Number Axis[4][256];   // As returned by AXIS()
+
+} Eval4BytesData;
+
+
+static
+void Eval4Bytes(const cmsUInt8Number* In, cmsUInt8Number* Out, cmsUInt32Number nPixels, const void* D)
+{
+    const Eval4BytesData* p = (const Eval4BytesData*) D;
+    const cmsUInt16Number* Table = (cmsUInt16Number*) p -> Params -> Table;
+    cmsUInt32Number O[4], w[4];
+
+    for (; nPixels > 0; nPixels--) {
+
+        const cmsUInt16Number* T = Table + p -> Node[0][In[0]] + p -> Node[1][In[1]] + p -> Node[2][In[2]] + p -> Node[3][In[3]];
+        const cmsUInt64Number  k = p -> Axis[0][In[0]];
+        const cmsUInt32Number K1 = (cmsUInt32Number) k;
+
+        SelectTetrahedron(p -> Axis[1][In[1]], p -> Axis[2][In[2]], p -> Axis[3][In[3]], O, w);
+
+#ifdef CMS_USE_SSE2_INTERPOLATION
+        {
+            __m128i v = Eval4InputsSSE2(T, K1, AXIS_REST(k), O, w, 3);
+            int c;
+
+            // This is FROM_16_TO_8()
+            v = _mm_srli_epi16(_mm_add_epi16(_mm_mulhi_epu16(v, _mm_set1_epi16((short) 65281)), _mm_set1_epi16(128)), 8);
+            c = _mm_cvtsi128_si32(_mm_packus_epi16(v, v));
+
+            Out[0] = (cmsUInt8Number) c;
+            Out[1] = (cmsUInt8Number) (c >> 8);
+            Out[2] = (cmsUInt8Number) (c >> 16);
+        }
+#else
+        {
+            cmsUInt16Number v[3];
+            int i;
+
+            for (i=0; i < 3; i++, T++)
+                v[i] = LinearInterp((cmsS15Fixed16Number) AXIS_REST(k), Tetrahedron(T, O, w), Tetrahedron(T + K1, O, w));
+
+            Out[0] = FROM_16_TO_8(v[0]);
+            Out[1] = FROM_16_TO_8(v[1]);
+            Out[2] = FROM_16_TO_8(v[2]);
+        }
+#endif
+
+        In  += 4;
+        Out += 3;
+    }
+}
+
+// Used if the formatters are changed after creating the transform
+static
+void Eval4Bytes16(CMSREGISTER const cmsUInt16Number Input[],
+                  CMSREGISTER cmsUInt16Number Output[],
+                  CMSREGISTER const void* D)
+{
+    const Eval4BytesData* p = (const Eval4BytesData*) D;
+
+    Eval4Inputs(Input, Output, p -> Params);
+}
+
+static
+void Eval4BytesFree(cmsContext ContextID, void* Data)
+{
+    _cmsFree(ContextID, Data);
+}
+
+static
+void* Eval4BytesDup(cmsContext ContextID, const void* Data)
+{
+    return _cmsDupMem(ContextID, Data, sizeof(Eval4BytesData));
+}
+
+// Setup the evaluator above on a pipeline that is just a CLUT. Returns FALSE if not suitable.
+cmsBool _cmsSetEval4Bytes(cmsPipeline* Lut, const cmsInterpParams* Params)
+{
+    Eval4BytesData* p;
+    cmsUInt32Number i, v, fixed;
+
+    if (Params -> Interpolation.Lerp16 != Eval4Inputs || Params -> nOutputs != 3) return FALSE;
+
+    p = (Eval4BytesData*) _cmsMalloc(Params -> ContextID, sizeof(Eval4BytesData));
+    if (p == NULL) return FALSE;
+
+    p -> ContextID = Params -> ContextID;
+    p -> Params    = Params;
+
+    for (i=0; i < 4; i++) {
+        for (v=0; v < 256; v++) {
+
+            fixed = ToFixedDomain(FROM_8_TO_16(v), Params -> Domain[i]);
+
+            p -> Node[i][v] = Params -> opta[3-i] * FIXED_TO_INT(fixed);
+            p -> Axis[i][v] = AXIS(fixed, Params -> opta[3-i]);
+        }
+    }
+
+    _cmsPipelineSetOptimizationParameters(Lut, Eval4Bytes16, (void*) p, Eval4BytesFree, Eval4BytesDup);
+    Lut -> EvalBytesFn = Eval4Bytes;
+    return TRUE;
+}
+
+
 // For more that 3 inputs (i.e., CMYK)
 // evaluate two 3-dimensional interpolations and then linearly interpolate between them.
 static

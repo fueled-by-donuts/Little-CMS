@@ -975,6 +975,9 @@ struct _cmsPipeline_struct {
     cmsBool  SaveAs8Bits;            // Implementation-specific: save as 8 bits if possible
 };
 
+// Faster evaluation of CLUTs from 4 to 3 channels in 8 bits. Returns FALSE if not suitable
+cmsBool _cmsSetEval4Bytes(cmsPipeline* Lut, const cmsInterpParams* Params);
+
 // LUT reading & creation -------------------------------------------------------------------------------------------
 
 // Read tags using low-level function, provide necessary glue code to adapt versions, etc. All those return a brand new copy
