@@ -76,16 +76,16 @@ typedef struct {
 
     cmsContext ContextID;
 
-    cmsS1Fixed14Number Shaper1R[256];  // from 0..255 to 1.14  (0.0...1.0)
-    cmsS1Fixed14Number Shaper1G[256];
-    cmsS1Fixed14Number Shaper1B[256];
+    // First shaper (from 0..255 to 1.14) already multiplied by the matrix (n.14), so evaluating the matrix is just
+    // adding one row of each table. Needs a saturation after that. The last element of the rows is for alignment.
+    cmsS1Fixed14Number Shaper1R[256][4];
+    cmsS1Fixed14Number Shaper1G[256][4];
+    cmsS1Fixed14Number Shaper1B[256][4];
 
-    cmsS1Fixed14Number Mat[3][3];     // n.14 to n.14 (needs a saturation after that)
-    cmsS1Fixed14Number Off[3];
+    cmsS1Fixed14Number Off[4];        // Includes rounding
 
-    cmsUInt16Number Shaper2R[16385];    // 1.14 to 0..255
-    cmsUInt16Number Shaper2G[16385];
-    cmsUInt16Number Shaper2B[16385];
+    cmsUInt32Number Shaper2Index[3];     // Which one of the tables below to use, since those are often the same
+    cmsUInt16Number Shaper2[3][16385];   // 1.14 to 0..255
 
 } MatShaper8Data;
 
@@ -1536,95 +1536,139 @@ void* DupMatShaper(cmsContext ContextID, const void* Data)
 
 
 // A fast matrix-shaper evaluator for 8 bits. This is a bit tricky since I'm using 1.14 signed fixed point
-// to accomplish some performance. Actually it takes 256x3 16 bits tables and 16385 x 3 tables of 8 bits,
-// in total about 50K, and the performance boost is huge!
-static CMS_NO_SANITIZE
+// to accomplish some performance. Actually it takes 256x4x3 tables of 32 bits and 16385 x 3 tables of 16 bits,
+// in total about 110K, and the performance boost is huge!
+cmsINLINE
+void MatShaperEval(const MatShaper8Data* p, cmsUInt32Number ri, cmsUInt32Number gi, cmsUInt32Number bi, cmsS1Fixed14Number l[4])
+{
+    const cmsS1Fixed14Number* r = p->Shaper1R[ri];
+    const cmsS1Fixed14Number* g = p->Shaper1G[gi];
+    const cmsS1Fixed14Number* b = p->Shaper1B[bi];
+    int i;
+
+    for (i=0; i < 4; i++) {
+
+        // Evaluate the matrix in 1.14 fixed point
+        cmsUInt32Number   Sum = (cmsUInt32Number) r[i] + (cmsUInt32Number) g[i] + (cmsUInt32Number) b[i] + (cmsUInt32Number) p->Off[i];
+        cmsS1Fixed14Number v  = (cmsS1Fixed14Number) Sum >> 14;
+
+        // Now we have to clip to 0..1.0 range
+        v = (v < 0) ? 0 : v;
+        l[i] = (v > 16384) ? 16384 : v;
+    }
+}
+
+static
 void MatShaperEval16(CMSREGISTER const cmsUInt16Number In[],
                      CMSREGISTER cmsUInt16Number Out[],
                      CMSREGISTER const void* D)
 {
-    MatShaper8Data* p = (MatShaper8Data*) D;
-    cmsS1Fixed14Number l1, l2, l3, r, g, b;
-    cmsUInt32Number ri, gi, bi;
+    const MatShaper8Data* p = (const MatShaper8Data*) D;
+    cmsS1Fixed14Number l[4];
 
     // In this case (and only in this case!) we can use this simplification since
     // In[] is assured to come from a 8 bit number. (a << 8 | a)
-    ri = In[0] & 0xFFU;
-    gi = In[1] & 0xFFU;
-    bi = In[2] & 0xFFU;
-
-    // Across first shaper, which also converts to 1.14 fixed point
-    r = p->Shaper1R[ri];
-    g = p->Shaper1G[gi];
-    b = p->Shaper1B[bi];
-
-    // Evaluate the matrix in 1.14 fixed point
-    l1 =  (p->Mat[0][0] * r + p->Mat[0][1] * g + p->Mat[0][2] * b + p->Off[0] + 0x2000) >> 14;
-    l2 =  (p->Mat[1][0] * r + p->Mat[1][1] * g + p->Mat[1][2] * b + p->Off[1] + 0x2000) >> 14;
-    l3 =  (p->Mat[2][0] * r + p->Mat[2][1] * g + p->Mat[2][2] * b + p->Off[2] + 0x2000) >> 14;
-
-    // Now we have to clip to 0..1.0 range
-    ri = (l1 < 0) ? 0 : ((l1 > 16384) ? 16384U : (cmsUInt32Number) l1);
-    gi = (l2 < 0) ? 0 : ((l2 > 16384) ? 16384U : (cmsUInt32Number) l2);
-    bi = (l3 < 0) ? 0 : ((l3 > 16384) ? 16384U : (cmsUInt32Number) l3);
+    MatShaperEval(p, In[0] & 0xFFU, In[1] & 0xFFU, In[2] & 0xFFU, l);
 
     // And across second shaper,
-    Out[0] = p->Shaper2R[ri];
-    Out[1] = p->Shaper2G[gi];
-    Out[2] = p->Shaper2B[bi];
-
+    Out[0] = p->Shaper2[p->Shaper2Index[0]][l[0]];
+    Out[1] = p->Shaper2[p->Shaper2Index[1]][l[1]];
+    Out[2] = p->Shaper2[p->Shaper2Index[2]][l[2]];
 }
 
-// This table converts from 8 bits to 1.14 after applying the curve
+// Same, but for many pixels of 3 consecutive bytes each, both on input and output. Valid only if the second shaper
+// was computed for 8 bits.
 static
-void FillFirstShaper(cmsS1Fixed14Number* Table, cmsToneCurve* Curve)
+void MatShaperEvalBytes(const cmsUInt8Number* In, cmsUInt8Number* Out, cmsUInt32Number nPixels, const void* D)
 {
-    int i;
-    cmsFloat32Number R, y;
+    const MatShaper8Data* p = (const MatShaper8Data*) D;
+    const cmsUInt16Number* Shaper2R = p->Shaper2[p->Shaper2Index[0]];
+    const cmsUInt16Number* Shaper2G = p->Shaper2[p->Shaper2Index[1]];
+    const cmsUInt16Number* Shaper2B = p->Shaper2[p->Shaper2Index[2]];
+    cmsS1Fixed14Number l[4];
+
+    for (; nPixels > 0; nPixels--) {
+
+        MatShaperEval(p, In[0], In[1], In[2], l);
+
+        // Low byte is always equal to msb
+        Out[0] = (cmsUInt8Number) (Shaper2R[l[0]] & 0xFFU);
+        Out[1] = (cmsUInt8Number) (Shaper2G[l[1]] & 0xFFU);
+        Out[2] = (cmsUInt8Number) (Shaper2B[l[2]] & 0xFFU);
+
+        In  += 3;
+        Out += 3;
+    }
+}
+
+// This table converts from 8 bits to 1.14 after applying the curve, and then multiplies by a column of the matrix.
+static
+void FillFirstShaper(cmsS1Fixed14Number Table[256][4], cmsToneCurve* Curve, const cmsMAT3* Mat, int Column)
+{
+    int i, j;
+    cmsFloat32Number R[256], y[256];
+    cmsS1Fixed14Number v, m;
+
+    for (i=0; i < 256; i++)
+        R[i] = (cmsFloat32Number) (i / 255.0);
+
+    _cmsEvalToneCurveFloatLine(Curve, R, y, 256);
 
     for (i=0; i < 256; i++) {
 
-        R   = (cmsFloat32Number) (i / 255.0);
-        y   = cmsEvalToneCurveFloat(Curve, R);
-
-        if (y < 131072.0)
-            Table[i] = DOUBLE_TO_1FIXED14(y);
+        if (y[i] < 131072.0)
+            v = DOUBLE_TO_1FIXED14(y[i]);
         else
-            Table[i] = 0x7fffffff;
+            v = 0x7fffffff;
+
+        // Convert matrix to nFixed14. Note that those values may take more than 16 bits, and the product may overflow
+        for (j=0; j < 3; j++) {
+
+            m = DOUBLE_TO_1FIXED14(Mat->v[j].n[Column]);
+            Table[i][j] = (cmsS1Fixed14Number) ((cmsUInt32Number) m * (cmsUInt32Number) v);
+        }
+
+        Table[i][3] = 0;
     }
 }
 
 // This table converts form 1.14 (being 0x4000 the last entry) to 8 bits after applying the curve
 static
-void FillSecondShaper(cmsUInt16Number* Table, cmsToneCurve* Curve, cmsBool Is8BitsOutput)
+cmsBool FillSecondShaper(cmsContext ContextID, cmsUInt16Number* Table, cmsToneCurve* Curve, cmsBool Is8BitsOutput)
 {
-    int i;
-    cmsFloat32Number R, Val;
+    cmsUInt32Number i, j, n;
+    cmsFloat32Number R[256];
+    _cmsToneCurveTo16* To16 = _cmsToneCurveTo16Alloc(ContextID, Curve, 1024);
 
-    for (i=0; i < 16385; i++) {
+    if (To16 == NULL) return FALSE;
 
-        R   = (cmsFloat32Number) (i / 16384.0);
-        Val = cmsEvalToneCurveFloat(Curve, R);    // Val comes 0..1.0
+    for (i=0; i < 16385; i += n) {
 
-        if (Val < 0)
-            Val = 0;
+        n = (16385 - i) < 256 ? (16385 - i) : 256;
 
-        if (Val > 1.0)
-            Val = 1.0;
+        for (j=0; j < n; j++)
+            R[j] = (cmsFloat32Number) ((i + j) / 16384.0);
 
-        if (Is8BitsOutput) {
+        _cmsToneCurveTo16Eval(To16, R, Table + i, n);
+    }
+
+    _cmsToneCurveTo16Free(To16);
+
+    if (Is8BitsOutput) {
+
+        for (i=0; i < 16385; i++) {
 
             // If 8 bits output, we can optimize further by computing the / 257 part.
             // first we compute the resulting byte and then we store the byte times
             // 257. This quantization allows to round very quick by doing a >> 8, but
             // since the low byte is always equal to msb, we can do a & 0xff and this works!
-            cmsUInt16Number w = _cmsQuickSaturateWord(Val * 65535.0);
-            cmsUInt8Number  b = FROM_16_TO_8(w);
+            cmsUInt8Number  b = FROM_16_TO_8(Table[i]);
 
             Table[i] = FROM_8_TO_16(b);
         }
-        else Table[i]  = _cmsQuickSaturateWord(Val * 65535.0);
     }
+
+    return TRUE;
 }
 
 // Compute the matrix-shaper structure
@@ -1632,7 +1676,7 @@ static
 cmsBool SetMatShaper(cmsPipeline* Dest, cmsToneCurve* Curve1[3], cmsMAT3* Mat, cmsVEC3* Off, cmsToneCurve* Curve2[3], cmsUInt32Number* OutputFormat)
 {
     MatShaper8Data* p;
-    int i, j;
+    cmsUInt32Number i, j;
     cmsBool Is8Bits = _cmsFormatterIs8bit(*OutputFormat);
 
     // Allocate a big chuck of memory to store precomputed tables
@@ -1642,29 +1686,32 @@ cmsBool SetMatShaper(cmsPipeline* Dest, cmsToneCurve* Curve1[3], cmsMAT3* Mat, c
     p -> ContextID = Dest -> ContextID;
 
     // Precompute tables
-    FillFirstShaper(p ->Shaper1R, Curve1[0]);
-    FillFirstShaper(p ->Shaper1G, Curve1[1]);
-    FillFirstShaper(p ->Shaper1B, Curve1[2]);
+    FillFirstShaper(p ->Shaper1R, Curve1[0], Mat, 0);
+    FillFirstShaper(p ->Shaper1G, Curve1[1], Mat, 1);
+    FillFirstShaper(p ->Shaper1B, Curve1[2], Mat, 2);
 
-    FillSecondShaper(p ->Shaper2R, Curve2[0], Is8Bits);
-    FillSecondShaper(p ->Shaper2G, Curve2[1], Is8Bits);
-    FillSecondShaper(p ->Shaper2B, Curve2[2], Is8Bits);
-
-    // Convert matrix to nFixed14. Note that those values may take more than 16 bits 
     for (i=0; i < 3; i++) {
-        for (j=0; j < 3; j++) {
-            p ->Mat[i][j] = DOUBLE_TO_1FIXED14(Mat->v[i].n[j]);
+
+        for (j=0; j < i; j++)
+            if (_cmsIsSameToneCurve(Curve2[i], Curve2[j])) break;
+
+        p ->Shaper2Index[i] = j;
+
+        if (i == j && !FillSecondShaper(Dest ->ContextID, p ->Shaper2[i], Curve2[i], Is8Bits)) {
+
+            _cmsFree(Dest ->ContextID, p);
+            return FALSE;
         }
     }
 
-    for (i=0; i < 3; i++) {
+    for (i=0; i < 4; i++) {
 
-        if (Off == NULL) {
-            p ->Off[i] = 0;
-        }
-        else {
-            p ->Off[i] = DOUBLE_TO_1FIXED14(Off->n[i]);
-        }
+        cmsS1Fixed14Number v = 0;
+
+        if (Off != NULL && i < 3)
+            v = DOUBLE_TO_1FIXED14(Off->n[i]);
+
+        p ->Off[i] = (cmsS1Fixed14Number) ((cmsUInt32Number) v + 0x2000U);
     }
 
     // Mark as optimized for faster formatter
@@ -1673,6 +1720,10 @@ cmsBool SetMatShaper(cmsPipeline* Dest, cmsToneCurve* Curve1[3], cmsMAT3* Mat, c
 
     // Fill function pointers
     _cmsPipelineSetOptimizationParameters(Dest, MatShaperEval16, (void*) p, FreeMatShaper, DupMatShaper);
+
+    if (Is8Bits)
+        Dest ->EvalBytesFn = MatShaperEvalBytes;
+
     return TRUE;
 }
 

@@ -950,6 +950,9 @@ void               _cmsToneCurveTo16Eval(const _cmsToneCurveTo16* t, const cmsFl
 
 cmsBool _cmsIsSameToneCurve(const cmsToneCurve* a, const cmsToneCurve* b);
 
+// Evaluates a pipeline on many pixels. Channels are consecutive bytes, both on input and output
+typedef void (* _cmsPipelineEvalBytesFn)(const cmsUInt8Number* In, cmsUInt8Number* Out, cmsUInt32Number nPixels, const void* Data);
+
 struct _cmsPipeline_struct {
 
     cmsStage* Elements;                                // Points to elements chain
@@ -960,6 +963,7 @@ struct _cmsPipeline_struct {
 
    _cmsPipelineEval16Fn    Eval16Fn;
    _cmsPipelineEvalFloatFn EvalFloatFn;
+   _cmsPipelineEvalBytesFn EvalBytesFn;                // Optional, NULL if not available
    _cmsFreeUserDataFn      FreeDataFn;
    _cmsDupUserDataFn       DupDataFn;
 
@@ -1037,6 +1041,9 @@ cmsPipeline*     _cmsCreateGamutCheckPipeline(cmsContext ContextID,
 
 cmsBool         _cmsFormatterIsFloat(cmsUInt32Number Type);
 cmsBool         _cmsFormatterIs8bit(cmsUInt32Number Type);
+
+// TRUE if both input and output are just consecutive bytes, one per channel and in the order of the channels
+cmsBool         _cmsTransformIsBytes(const struct _cmstransform_struct* p, cmsUInt32Number nInputs, cmsUInt32Number nOutputs);
 
 CMSCHECKPOINT cmsFormatter CMSEXPORT _cmsGetFormatter(cmsContext ContextID,
                                                       cmsUInt32Number Type,          // Specific type, i.e. TYPE_RGB_8
