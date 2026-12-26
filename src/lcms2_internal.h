@@ -938,6 +938,18 @@ cmsStage*                          _cmsStageClipNegatives(cmsContext ContextID, 
 // For curve set only
 cmsToneCurve**  _cmsStageGetPtrToCurveSet(const cmsStage* mpe);
 
+// Evaluates n values, same results as calling cmsEvalToneCurveFloat() on each one
+void _cmsEvalToneCurveFloatLine(const cmsToneCurve* Curve, const cmsFloat32Number In[], cmsFloat32Number Out[], cmsUInt32Number n);
+
+// For a curve when only the result in 16 bits is needed
+typedef struct _cmsToneCurveTo16_struct _cmsToneCurveTo16;
+
+_cmsToneCurveTo16* _cmsToneCurveTo16Alloc(cmsContext ContextID, const cmsToneCurve* Curve, cmsUInt32Number nIntervals);
+void               _cmsToneCurveTo16Free(_cmsToneCurveTo16* t);
+void               _cmsToneCurveTo16Eval(const _cmsToneCurveTo16* t, const cmsFloat32Number In[], cmsUInt16Number Out[], cmsUInt32Number n);
+
+cmsBool _cmsIsSameToneCurve(const cmsToneCurve* a, const cmsToneCurve* b);
+
 struct _cmsPipeline_struct {
 
     cmsStage* Elements;                                // Points to elements chain
