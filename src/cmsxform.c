@@ -411,6 +411,8 @@ void PrecalculatedXFORM(_cmsTRANSFORM* p,
     CMSREGISTER cmsUInt8Number* output;
     cmsUInt16Number wIn[cmsMAXCHANNELS], wOut[cmsMAXCHANNELS];
     size_t i, j, strideIn, strideOut;
+    cmsBool IsBytes = p->Lut->EvalBytesFn != NULL &&
+                      _cmsTransformIsBytes(p, p->Lut->InputChannels, p->Lut->OutputChannels);
 
     _cmsHandleExtraChannels(p, in, out, PixelsPerLine, LineCount, Stride);
 
@@ -424,6 +426,11 @@ void PrecalculatedXFORM(_cmsTRANSFORM* p,
         accum = (cmsUInt8Number*)in + strideIn;
         output = (cmsUInt8Number*)out + strideOut;
 
+        if (IsBytes) {
+
+            p->Lut->EvalBytesFn(accum, output, PixelsPerLine, p->Lut->Data);
+        }
+        else
         for (j = 0; j < PixelsPerLine; j++) {
 
             accum = p->FromInput(p, wIn, accum, Stride->BytesPerPlaneIn);

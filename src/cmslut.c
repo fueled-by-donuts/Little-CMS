@@ -1784,6 +1784,7 @@ cmsPipeline* CMSEXPORT cmsPipelineDup(const cmsPipeline* lut)
 
     NewLUT ->Eval16Fn    = lut ->Eval16Fn;
     NewLUT ->EvalFloatFn = lut ->EvalFloatFn;
+    NewLUT ->EvalBytesFn = lut ->EvalBytesFn;
     NewLUT ->DupDataFn   = lut ->DupDataFn;
     NewLUT ->FreeDataFn  = lut ->FreeDataFn;
 
@@ -1966,6 +1967,7 @@ void CMSEXPORT _cmsPipelineSetOptimizationParameters(cmsPipeline* Lut,
 {
 
     Lut ->Eval16Fn = Eval16;
+    Lut ->EvalBytesFn = NULL;
     Lut ->DupDataFn = DupPrivateDataFn;
     Lut ->FreeDataFn = FreePrivateDataFn;
     Lut ->Data = PrivateData;

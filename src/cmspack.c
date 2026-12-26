@@ -4021,6 +4021,15 @@ cmsBool  _cmsFormatterIs8bit(cmsUInt32Number Type)
     return (Bytes == 1);
 }
 
+// Return whatever a transform has only consecutive bytes on input and output. Not all number of channels are known here.
+cmsBool _cmsTransformIsBytes(const struct _cmstransform_struct* p, cmsUInt32Number nInputs, cmsUInt32Number nOutputs)
+{
+    if (!(nInputs == 3 && p ->FromInput == Unroll3Bytes) &&
+        !(nInputs == 4 && p ->FromInput == Unroll4Bytes)) return FALSE;
+
+    return nOutputs == 3 && (p ->ToOutput == Pack3BytesOptimized || p ->ToOutput == Pack3Bytes);
+}
+
 // Build a suitable formatter for the colorspace of this profile
 cmsUInt32Number CMSEXPORT cmsFormatterForColorspaceOfProfile(cmsHPROFILE hProfile, cmsUInt32Number nBytes, cmsBool lIsFloat)
 {
