@@ -935,6 +935,9 @@ cmsStage*                          _cmsStageNormalizeToXyzFloat(cmsContext Conte
 cmsStage*                          _cmsStageClipNegatives(cmsContext ContextID, cmsUInt32Number nChannels);
 
 
+// Fills a 16 bits CLUT with the results of a pipeline, given in floating point
+cmsBool _cmsStageSampleCLutByPipeline(cmsStage* CLUT, const cmsPipeline* Lut);
+
 // For curve set only
 cmsToneCurve**  _cmsStageGetPtrToCurveSet(const cmsStage* mpe);
 

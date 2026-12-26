@@ -446,6 +446,14 @@ cmsInt32Number XFormSampler16(CMSREGISTER const cmsUInt16Number In[],
     return TRUE;
 }
 
+// Resample a pipeline into a CLUT. Many nodes at once if possible.
+static
+cmsBool SampleByPipeline(cmsStage* CLUT, cmsPipeline* Lut)
+{
+    return _cmsStageSampleCLutByPipeline(CLUT, Lut) ||
+           cmsStageSampleCLut16bit(CLUT, XFormSampler16, (void*) Lut, 0);
+}
+
 // Try to see if the curves of a given MPE are linear
 static
 cmsBool AllCurvesAreLinear(cmsStage* mpe)
@@ -744,7 +752,7 @@ cmsBool OptimizeByResampling(cmsPipeline** Lut, cmsUInt32Number Intent, cmsUInt3
 
     // Now its time to do the sampling. We have to ignore pre/post linearization
     // The source LUT without pre/post curves is passed as parameter.
-    if (!cmsStageSampleCLut16bit(CLUT, XFormSampler16, (void*) Src, 0)) {
+    if (!SampleByPipeline(CLUT, Src)) {
 Error:
         // Ops, something went wrong, Restore stages
         if (KeepPreLin != NULL) {
@@ -1185,7 +1193,7 @@ cmsBool OptimizeByComputingLinearization(cmsPipeline** Lut, cmsUInt32Number Inte
         goto Error;
 
     // Resample the LUT
-    if (!cmsStageSampleCLut16bit(OptimizedCLUTmpe, XFormSampler16, (void*) LutPlusCurves, 0)) goto Error;
+    if (!SampleByPipeline(OptimizedCLUTmpe, LutPlusCurves)) goto Error;
 
     // Free resources
     for (t = 0; t < OriginalLut ->InputChannels; t++) {
