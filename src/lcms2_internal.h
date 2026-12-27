@@ -935,8 +935,34 @@ cmsStage*                          _cmsStageNormalizeToXyzFloat(cmsContext Conte
 cmsStage*                          _cmsStageClipNegatives(cmsContext ContextID, cmsUInt32Number nChannels);
 
 
+// Fills a 16 bits CLUT with the results of a pipeline, given in floating point
+cmsBool _cmsStageSampleCLutByPipeline(cmsStage* CLUT, const cmsPipeline* Lut);
+
 // For curve set only
 cmsToneCurve**  _cmsStageGetPtrToCurveSet(const cmsStage* mpe);
+
+// Evaluates n values, same results as calling cmsEvalToneCurveFloat() on each one
+void _cmsEvalToneCurveFloatLine(const cmsToneCurve* Curve, const cmsFloat32Number In[], cmsFloat32Number Out[], cmsUInt32Number n);
+
+// Is the precision of floating point operations up to the compiler, as in x87 or -ffast-math? Then, evaluating a curve in a
+// different way may give a different result.
+#if defined(__FAST_MATH__) || (defined(__FLT_EVAL_METHOD__) && __FLT_EVAL_METHOD__ != 0)
+#   define CMS_INEXACT_FP 1
+#else
+#   define CMS_INEXACT_FP 0
+#endif
+
+// For a curve when only the result in 16 bits is needed
+typedef struct _cmsToneCurveTo16_struct _cmsToneCurveTo16;
+
+_cmsToneCurveTo16* _cmsToneCurveTo16Alloc(cmsContext ContextID, const cmsToneCurve* Curve, cmsUInt32Number nIntervals);
+void               _cmsToneCurveTo16Free(_cmsToneCurveTo16* t);
+void               _cmsToneCurveTo16Eval(const _cmsToneCurveTo16* t, const cmsFloat32Number In[], cmsUInt16Number Out[], cmsUInt32Number n);
+
+cmsBool _cmsIsSameToneCurve(const cmsToneCurve* a, const cmsToneCurve* b);
+
+// Evaluates a pipeline on many pixels. Channels are consecutive bytes, both on input and output
+typedef void (* _cmsPipelineEvalBytesFn)(const cmsUInt8Number* In, cmsUInt8Number* Out, cmsUInt32Number nPixels, const void* Data);
 
 struct _cmsPipeline_struct {
 
@@ -948,6 +974,7 @@ struct _cmsPipeline_struct {
 
    _cmsPipelineEval16Fn    Eval16Fn;
    _cmsPipelineEvalFloatFn EvalFloatFn;
+   _cmsPipelineEvalBytesFn EvalBytesFn;                // Optional, NULL if not available
    _cmsFreeUserDataFn      FreeDataFn;
    _cmsDupUserDataFn       DupDataFn;
 
@@ -955,6 +982,9 @@ struct _cmsPipeline_struct {
 
     cmsBool  SaveAs8Bits;            // Implementation-specific: save as 8 bits if possible
 };
+
+// Faster evaluation of CLUTs from 4 to 3 channels in 8 bits. Returns FALSE if not suitable
+cmsBool _cmsSetEval4Bytes(cmsPipeline* Lut, const cmsInterpParams* Params);
 
 // LUT reading & creation -------------------------------------------------------------------------------------------
 
@@ -1025,6 +1055,9 @@ cmsPipeline*     _cmsCreateGamutCheckPipeline(cmsContext ContextID,
 
 cmsBool         _cmsFormatterIsFloat(cmsUInt32Number Type);
 cmsBool         _cmsFormatterIs8bit(cmsUInt32Number Type);
+
+// TRUE if both input and output are just consecutive bytes, one per channel and in the order of the channels
+cmsBool         _cmsTransformIsBytes(const struct _cmstransform_struct* p, cmsUInt32Number nInputs, cmsUInt32Number nOutputs);
 
 CMSCHECKPOINT cmsFormatter CMSEXPORT _cmsGetFormatter(cmsContext ContextID,
                                                       cmsUInt32Number Type,          // Specific type, i.e. TYPE_RGB_8

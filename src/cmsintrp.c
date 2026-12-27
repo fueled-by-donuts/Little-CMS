@@ -26,6 +26,12 @@
 
 #include "lcms2_internal.h"
 
+// SSE2 is always there on x86-64. Otherwise it depends on compiler switches
+#if !defined(CMS_DONT_USE_SSE2) && (defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2))
+#   include <emmintrin.h>
+#   define CMS_USE_SSE2_INTERPOLATION 1
+#endif
+
 // This module incorporates several interpolation routines, for 1 to 8 channels on input and
 // up to 65535 channels on output. The user may change those by using the interpolation plug-in
 
@@ -717,320 +723,358 @@ void TetrahedralInterpFloat(const cmsFloat32Number Input[],
 
 #undef DENS
 
-static CMS_NO_SANITIZE
+// The six tetrahedra differ only in the order in which the axes are followed, which goes from the largest rest to the
+// smallest. So, sorting the axes selects the tetrahedron, once for all channels. When two rests are equal any order
+// gives the same result, because the node that would be different gets a weight of zero.
+//
+// An axis is its rest, in the high half, and the offset to the next node. On a node, which includes the last one, there
+// is no need for the next. There are no branches because those would be unpredictable.
+#define AXIS(fixed, offset)  (((cmsUInt64Number) FIXED_REST_TO_INT(fixed) << 32) | (FIXED_REST_TO_INT(fixed) == 0 ? 0 : (offset)))
+#define AXIS_REST(a)         ((cmsUInt32Number) ((a) >> 32))
+#define SORT_AXES(a, b)      { cmsUInt64Number Swap = ((a) ^ (b)) & ((cmsUInt64Number) 0 - (cmsUInt64Number) ((a) < (b))); (a) ^= Swap; (b) ^= Swap; }
+
+// Get the offsets of the 4 nodes of the tetrahedron and their weights. The first one has to be subtracted.
+cmsINLINE void SelectTetrahedron(cmsUInt64Number ax, cmsUInt64Number ay, cmsUInt64Number az, cmsUInt32Number O[4], cmsUInt32Number w[4])
+{
+    SORT_AXES(ax, ay);
+    SORT_AXES(ay, az);
+    SORT_AXES(ax, ay);
+
+    O[0] = 0;
+    O[1] = (cmsUInt32Number) ax;
+    O[2] = (cmsUInt32Number) ay + O[1];
+    O[3] = (cmsUInt32Number) az + O[2];
+
+    w[0] = AXIS_REST(ax);
+    w[1] = AXIS_REST(ax) - AXIS_REST(ay);
+    w[2] = AXIS_REST(ay) - AXIS_REST(az);
+    w[3] = AXIS_REST(az);
+}
+
+// Position on an axis as 16.16 fixed point. This is _cmsToFixedDomain() without sign.
+cmsINLINE cmsUInt32Number ToFixedDomain(cmsUInt16Number Input, cmsUInt32Number Domain)
+{
+    cmsUInt32Number a = (cmsUInt32Number) Input * Domain;
+
+    return a + (a + 0x7fffU) / 0xffffU;
+}
+
+// Output should be computed as x = ROUND_FIXED_TO_INT(_cmsToFixedDomain(Rest))
+// which expands as: x = (Rest + ((Rest+0x7fff)/0xFFFF) + 0x8000)>>16
+// This can be replaced by: t = Rest+0x8001, x = (t + (t>>16))>>16
+// at the cost of being off by one at 7fff and 17ffe.
+cmsINLINE cmsUInt16Number Tetrahedron(const cmsUInt16Number* T, const cmsUInt32Number O[4], const cmsUInt32Number w[4])
+{
+    cmsUInt32Number Rest = T[O[1]] * w[1] + T[O[2]] * w[2] + T[O[3]] * w[3] - T[0] * w[0] + 0x8001U;
+
+    // This is a signed number, but adding could overflow. Overflows are harmless.
+    Rest += (cmsUInt32Number) ((cmsS15Fixed16Number) Rest >> 16);
+
+    return (cmsUInt16Number) (T[0] + (Rest >> 16));
+}
+
+#ifdef CMS_USE_SSE2_INTERPOLATION
+
+// Load and store 3 or 4 channels. If 3, the table may end right after the last one.
+cmsINLINE __m128i LoadChannels(const cmsUInt16Number* Node, int nChan)
+{
+    int c01;
+
+    if (nChan == 4) return _mm_loadl_epi64((const __m128i*) Node);
+
+    memcpy(&c01, Node, sizeof(c01));
+    return _mm_insert_epi16(_mm_cvtsi32_si128(c01), Node[2], 2);
+}
+
+cmsINLINE void StoreChannels(cmsUInt16Number* Output, __m128i v, int nChan)
+{
+    int c01;
+
+    if (nChan == 4) {
+        _mm_storel_epi64((__m128i*) Output, v);
+        return;
+    }
+
+    c01 = _mm_cvtsi128_si32(v);
+    memcpy(Output, &c01, sizeof(c01));
+    Output[2] = (cmsUInt16Number) _mm_extract_epi16(v, 2);
+}
+
+// Multiply 8 unsigned words by a weight of 0..0xffff, 32 bits result
+cmsINLINE void MulWeight(__m128i v, cmsUInt32Number w, __m128i* lo, __m128i* hi)
+{
+    __m128i w8 = _mm_shufflelo_epi16(_mm_cvtsi32_si128((int) w), 0);
+    __m128i l, h;
+
+    w8  = _mm_unpacklo_epi64(w8, w8);
+    l   = _mm_mullo_epi16(v, w8);
+    h   = _mm_mulhi_epu16(v, w8);
+    *lo = _mm_unpacklo_epi16(l, h);
+    *hi = _mm_unpackhi_epi16(l, h);
+}
+
+// Interpolate 8 words inside a tetrahedron, same operations as in the C code
+cmsINLINE __m128i TetrahedronSSE2(const __m128i n[4], const cmsUInt32Number w[4])
+{
+    __m128i lo = _mm_set1_epi32(0x8001);
+    __m128i hi = lo;
+    __m128i l, h;
+
+    MulWeight(n[1], w[1], &l, &h);
+    lo = _mm_add_epi32(lo, l);
+    hi = _mm_add_epi32(hi, h);
+    MulWeight(n[2], w[2], &l, &h);
+    lo = _mm_add_epi32(lo, l);
+    hi = _mm_add_epi32(hi, h);
+    MulWeight(n[3], w[3], &l, &h);
+    lo = _mm_add_epi32(lo, l);
+    hi = _mm_add_epi32(hi, h);
+    MulWeight(n[0], w[0], &l, &h);
+    lo = _mm_sub_epi32(lo, l);
+    hi = _mm_sub_epi32(hi, h);
+
+    lo = _mm_srai_epi32(_mm_add_epi32(lo, _mm_srai_epi32(lo, 16)), 16);
+    hi = _mm_srai_epi32(_mm_add_epi32(hi, _mm_srai_epi32(hi, 16)), 16);
+
+    return _mm_add_epi16(n[0], _mm_packs_epi32(lo, hi));
+}
+
+// Tetrahedral interpolation on 3 or 4 channels
+cmsINLINE void TetrahedralSSE2(const cmsUInt16Number* T, cmsUInt16Number* Output,
+                               const cmsUInt32Number O[4], const cmsUInt32Number w[4], int nChan)
+{
+    __m128i n[4];
+
+    n[0] = LoadChannels(T, nChan);
+    n[1] = LoadChannels(T + O[1], nChan);
+    n[2] = LoadChannels(T + O[2], nChan);
+    n[3] = LoadChannels(T + O[3], nChan);
+
+    StoreChannels(Output, TetrahedronSSE2(n, w), nChan);
+}
+
+// Same, on both sides of the first axis at once, which are K1 entries apart, and then the linear interpolation
+cmsINLINE __m128i Eval4InputsSSE2(const cmsUInt16Number* T, cmsUInt32Number K1, cmsUInt32Number rk,
+                                  const cmsUInt32Number O[4], const cmsUInt32Number w[4], int nChan)
+{
+    __m128i n[4], v, l, h;
+    int i;
+
+    for (i=0; i < 4; i++)
+        n[i] = _mm_unpacklo_epi64(LoadChannels(T + O[i], nChan), LoadChannels(T + K1 + O[i], nChan));
+
+    v = TetrahedronSSE2(n, w);
+
+    MulWeight(v, rk, &l, &h);
+    h = _mm_add_epi32(_mm_sub_epi32(h, l), _mm_set1_epi32(0x8000));
+
+    return _mm_add_epi16(v, _mm_packs_epi32(_mm_srai_epi32(h, 16), h));
+}
+
+#endif
+
+static
 void TetrahedralInterp16(CMSREGISTER const cmsUInt16Number Input[],
                          CMSREGISTER cmsUInt16Number Output[],
                          CMSREGISTER const cmsInterpParams* p)
 {
-    const cmsUInt16Number* LutTable = (cmsUInt16Number*) p -> Table;
-    cmsS15Fixed16Number fx, fy, fz;
-    cmsS15Fixed16Number rx, ry, rz;
-    int x0, y0, z0;
-    cmsS15Fixed16Number c0, c1, c2, c3, Rest;
-    cmsUInt32Number X0, X1, Y0, Y1, Z0, Z1;
+    const cmsUInt16Number* T = (cmsUInt16Number*) p -> Table;
+    cmsUInt32Number fx, fy, fz;
+    cmsUInt32Number O[4], w[4];
     cmsUInt32Number TotalOut = p -> nOutputs;
 
-    fx = _cmsToFixedDomain((int) Input[0] * p -> Domain[0]);
-    fy = _cmsToFixedDomain((int) Input[1] * p -> Domain[1]);
-    fz = _cmsToFixedDomain((int) Input[2] * p -> Domain[2]);
+    fx = ToFixedDomain(Input[0], p -> Domain[0]);
+    fy = ToFixedDomain(Input[1], p -> Domain[1]);
+    fz = ToFixedDomain(Input[2], p -> Domain[2]);
 
-    x0 = FIXED_TO_INT(fx);
-    y0 = FIXED_TO_INT(fy);
-    z0 = FIXED_TO_INT(fz);
+    T += p -> opta[2] * FIXED_TO_INT(fx) + p -> opta[1] * FIXED_TO_INT(fy) + p -> opta[0] * FIXED_TO_INT(fz);
 
-    rx = FIXED_REST_TO_INT(fx);
-    ry = FIXED_REST_TO_INT(fy);
-    rz = FIXED_REST_TO_INT(fz);
+    SelectTetrahedron(AXIS(fx, p -> opta[2]), AXIS(fy, p -> opta[1]), AXIS(fz, p -> opta[0]), O, w);
 
-    X0 = p -> opta[2] * x0;
-    X1 = (Input[0] == 0xFFFFU ? 0 : p->opta[2]);
+#ifdef CMS_USE_SSE2_INTERPOLATION
 
-    Y0 = p -> opta[1] * y0;
-    Y1 = (Input[1] == 0xFFFFU ? 0 : p->opta[1]);
+    for (; TotalOut >= 4; TotalOut -= 4) {
 
-    Z0 = p -> opta[0] * z0;
-    Z1 = (Input[2] == 0xFFFFU ? 0 : p->opta[0]);
-    
-    LutTable += X0+Y0+Z0;
-
-    // Output should be computed as x = ROUND_FIXED_TO_INT(_cmsToFixedDomain(Rest))
-    // which expands as: x = (Rest + ((Rest+0x7fff)/0xFFFF) + 0x8000)>>16
-    // This can be replaced by: t = Rest+0x8001, x = (t + (t>>16))>>16
-    // at the cost of being off by one at 7fff and 17ffe.
-
-    if (rx >= ry) {
-        if (ry >= rz) {
-            Y1 += X1;
-            Z1 += Y1;
-            for (; TotalOut; TotalOut--) {
-                c1 = LutTable[X1];
-                c2 = LutTable[Y1];
-                c3 = LutTable[Z1];
-                c0 = *LutTable++;
-                c3 -= c2;
-                c2 -= c1;
-                c1 -= c0;
-                Rest = c1 * rx + c2 * ry + c3 * rz + 0x8001;
-                *Output++ = (cmsUInt16Number) c0 + ((Rest + (Rest>>16))>>16);
-            }
-        } else if (rz >= rx) {
-            X1 += Z1;
-            Y1 += X1;
-            for (; TotalOut; TotalOut--) {
-                c1 = LutTable[X1];
-                c2 = LutTable[Y1];
-                c3 = LutTable[Z1];
-                c0 = *LutTable++;
-                c2 -= c1;
-                c1 -= c3;
-                c3 -= c0;
-                Rest = c1 * rx + c2 * ry + c3 * rz + 0x8001;
-                *Output++ = (cmsUInt16Number) c0 + ((Rest + (Rest>>16))>>16);
-            }
-        } else {
-            Z1 += X1;
-            Y1 += Z1;
-            for (; TotalOut; TotalOut--) {
-                c1 = LutTable[X1];
-                c2 = LutTable[Y1];
-                c3 = LutTable[Z1];
-                c0 = *LutTable++;
-                c2 -= c3;
-                c3 -= c1;
-                c1 -= c0;
-                Rest = c1 * rx + c2 * ry + c3 * rz + 0x8001;
-                *Output++ = (cmsUInt16Number) c0 + ((Rest + (Rest>>16))>>16);
-            }
-        }
-    } else {
-        if (rx >= rz) {
-            X1 += Y1;
-            Z1 += X1;
-            for (; TotalOut; TotalOut--) {
-                c1 = LutTable[X1];
-                c2 = LutTable[Y1];
-                c3 = LutTable[Z1];
-                c0 = *LutTable++;
-                c3 -= c1;
-                c1 -= c2;
-                c2 -= c0;
-                Rest = c1 * rx + c2 * ry + c3 * rz + 0x8001;
-                *Output++ = (cmsUInt16Number) c0 + ((Rest + (Rest>>16))>>16);
-            }
-        } else if (ry >= rz) {
-            Z1 += Y1;
-            X1 += Z1;
-            for (; TotalOut; TotalOut--) {
-                c1 = LutTable[X1];
-                c2 = LutTable[Y1];
-                c3 = LutTable[Z1];
-                c0 = *LutTable++;
-                c1 -= c3;
-                c3 -= c2;
-                c2 -= c0;
-                Rest = c1 * rx + c2 * ry + c3 * rz + 0x8001;
-                *Output++ = (cmsUInt16Number) c0 + ((Rest + (Rest>>16))>>16);
-            }
-        } else {
-            Y1 += Z1;
-            X1 += Y1;
-            for (; TotalOut; TotalOut--) {
-                c1 = LutTable[X1];
-                c2 = LutTable[Y1];
-                c3 = LutTable[Z1];
-                c0 = *LutTable++;
-                c1 -= c2;
-                c2 -= c3;
-                c3 -= c0;
-                Rest = c1 * rx + c2 * ry + c3 * rz + 0x8001;
-                *Output++ = (cmsUInt16Number) c0 + ((Rest + (Rest>>16))>>16);
-            }
-        }
+        TetrahedralSSE2(T, Output, O, w, 4);
+        T += 4;
+        Output += 4;
     }
+
+    if (TotalOut == 3) {
+
+        TetrahedralSSE2(T, Output, O, w, 3);
+        return;
+    }
+
+#endif
+
+    for (; TotalOut; TotalOut--)
+        *Output++ = Tetrahedron(T++, O, w);
 }
 
 
-#define DENS(i,j,k) (LutTable[(i)+(j)+(k)+OutChan])
-static CMS_NO_SANITIZE
+// Four inputs are two tetrahedral interpolations, one on each side of the first axis, and a linear one between them.
+static
 void Eval4Inputs(CMSREGISTER const cmsUInt16Number Input[],
                      CMSREGISTER cmsUInt16Number Output[],
                      CMSREGISTER const cmsInterpParams* p16)
 {
-    const cmsUInt16Number* LutTable;
-    cmsS15Fixed16Number fk;
-    cmsS15Fixed16Number k0, rk;
-    int K0, K1;
-    cmsS15Fixed16Number    fx, fy, fz;
-    cmsS15Fixed16Number    rx, ry, rz;
-    int                    x0, y0, z0;
-    cmsS15Fixed16Number    X0, X1, Y0, Y1, Z0, Z1;
-    cmsUInt32Number i;
-    cmsS15Fixed16Number    c0, c1, c2, c3, Rest;
-    cmsUInt32Number        OutChan;
-    cmsUInt16Number        Tmp1[MAX_STAGE_CHANNELS], Tmp2[MAX_STAGE_CHANNELS];
+    const cmsUInt16Number* T = (cmsUInt16Number*) p16 -> Table;
+    cmsUInt32Number fk, fx, fy, fz, rk, K1;
+    cmsUInt32Number O[4], w[4];
+    cmsUInt32Number TotalOut = p16 -> nOutputs;
 
+    fk = ToFixedDomain(Input[0], p16 -> Domain[0]);
+    fx = ToFixedDomain(Input[1], p16 -> Domain[1]);
+    fy = ToFixedDomain(Input[2], p16 -> Domain[2]);
+    fz = ToFixedDomain(Input[3], p16 -> Domain[3]);
 
-    fk  = _cmsToFixedDomain((int) Input[0] * p16 -> Domain[0]);
-    fx  = _cmsToFixedDomain((int) Input[1] * p16 -> Domain[1]);
-    fy  = _cmsToFixedDomain((int) Input[2] * p16 -> Domain[2]);
-    fz  = _cmsToFixedDomain((int) Input[3] * p16 -> Domain[3]);
+    T += p16 -> opta[3] * FIXED_TO_INT(fk) + p16 -> opta[2] * FIXED_TO_INT(fx) +
+         p16 -> opta[1] * FIXED_TO_INT(fy) + p16 -> opta[0] * FIXED_TO_INT(fz);
 
-    k0  = FIXED_TO_INT(fk);
-    x0  = FIXED_TO_INT(fx);
-    y0  = FIXED_TO_INT(fy);
-    z0  = FIXED_TO_INT(fz);
+    rk = FIXED_REST_TO_INT(fk);
+    K1 = (rk == 0) ? 0 : p16 -> opta[3];
 
-    rk  = FIXED_REST_TO_INT(fk);
-    rx  = FIXED_REST_TO_INT(fx);
-    ry  = FIXED_REST_TO_INT(fy);
-    rz  = FIXED_REST_TO_INT(fz);
+    SelectTetrahedron(AXIS(fx, p16 -> opta[2]), AXIS(fy, p16 -> opta[1]), AXIS(fz, p16 -> opta[0]), O, w);
 
-    K0 = p16 -> opta[3] * k0;
-    K1 = K0 + (Input[0] == 0xFFFFU ? 0 : p16->opta[3]);
+#ifdef CMS_USE_SSE2_INTERPOLATION
 
-    X0 = p16 -> opta[2] * x0;
-    X1 = X0 + (Input[1] == 0xFFFFU ? 0 : p16->opta[2]);
+    for (; TotalOut >= 4; TotalOut -= 4) {
 
-    Y0 = p16 -> opta[1] * y0;
-    Y1 = Y0 + (Input[2] == 0xFFFFU ? 0 : p16->opta[1]);
-
-    Z0 = p16 -> opta[0] * z0;
-    Z1 = Z0 + (Input[3] == 0xFFFFU ? 0 : p16->opta[0]);
-
-    LutTable = (cmsUInt16Number*) p16 -> Table;
-    LutTable += K0;
-
-    for (OutChan=0; OutChan < p16 -> nOutputs; OutChan++) {
-
-        c0 = DENS(X0, Y0, Z0);
-
-        if (rx >= ry && ry >= rz) {
-
-            c1 = DENS(X1, Y0, Z0) - c0;
-            c2 = DENS(X1, Y1, Z0) - DENS(X1, Y0, Z0);
-            c3 = DENS(X1, Y1, Z1) - DENS(X1, Y1, Z0);
-
-        }
-        else
-            if (rx >= rz && rz >= ry) {
-
-                c1 = DENS(X1, Y0, Z0) - c0;
-                c2 = DENS(X1, Y1, Z1) - DENS(X1, Y0, Z1);
-                c3 = DENS(X1, Y0, Z1) - DENS(X1, Y0, Z0);
-
-            }
-            else
-                if (rz >= rx && rx >= ry) {
-
-                    c1 = DENS(X1, Y0, Z1) - DENS(X0, Y0, Z1);
-                    c2 = DENS(X1, Y1, Z1) - DENS(X1, Y0, Z1);
-                    c3 = DENS(X0, Y0, Z1) - c0;
-
-                }
-                else
-                    if (ry >= rx && rx >= rz) {
-
-                        c1 = DENS(X1, Y1, Z0) - DENS(X0, Y1, Z0);
-                        c2 = DENS(X0, Y1, Z0) - c0;
-                        c3 = DENS(X1, Y1, Z1) - DENS(X1, Y1, Z0);
-
-                    }
-                    else
-                        if (ry >= rz && rz >= rx) {
-
-                            c1 = DENS(X1, Y1, Z1) - DENS(X0, Y1, Z1);
-                            c2 = DENS(X0, Y1, Z0) - c0;
-                            c3 = DENS(X0, Y1, Z1) - DENS(X0, Y1, Z0);
-
-                        }
-                        else
-                            if (rz >= ry && ry >= rx) {
-
-                                c1 = DENS(X1, Y1, Z1) - DENS(X0, Y1, Z1);
-                                c2 = DENS(X0, Y1, Z1) - DENS(X0, Y0, Z1);
-                                c3 = DENS(X0, Y0, Z1) - c0;
-
-                            }
-                            else {
-                                c1 = c2 = c3 = 0;
-                            }
-
-        Rest = c1 * rx + c2 * ry + c3 * rz + 0x8001;
-
-        Tmp1[OutChan] = (cmsUInt16Number)c0 + ((Rest + (Rest >> 16)) >> 16);
+        StoreChannels(Output, Eval4InputsSSE2(T, K1, rk, O, w, 4), 4);
+        T += 4;
+        Output += 4;
     }
 
+    if (TotalOut == 3) {
 
-    LutTable = (cmsUInt16Number*) p16 -> Table;
-    LutTable += K1;
-
-    for (OutChan=0; OutChan < p16 -> nOutputs; OutChan++) {
-
-        c0 = DENS(X0, Y0, Z0);
-
-        if (rx >= ry && ry >= rz) {
-
-            c1 = DENS(X1, Y0, Z0) - c0;
-            c2 = DENS(X1, Y1, Z0) - DENS(X1, Y0, Z0);
-            c3 = DENS(X1, Y1, Z1) - DENS(X1, Y1, Z0);
-
-        }
-        else
-            if (rx >= rz && rz >= ry) {
-
-                c1 = DENS(X1, Y0, Z0) - c0;
-                c2 = DENS(X1, Y1, Z1) - DENS(X1, Y0, Z1);
-                c3 = DENS(X1, Y0, Z1) - DENS(X1, Y0, Z0);
-
-            }
-            else
-                if (rz >= rx && rx >= ry) {
-
-                    c1 = DENS(X1, Y0, Z1) - DENS(X0, Y0, Z1);
-                    c2 = DENS(X1, Y1, Z1) - DENS(X1, Y0, Z1);
-                    c3 = DENS(X0, Y0, Z1) - c0;
-
-                }
-                else
-                    if (ry >= rx && rx >= rz) {
-
-                        c1 = DENS(X1, Y1, Z0) - DENS(X0, Y1, Z0);
-                        c2 = DENS(X0, Y1, Z0) - c0;
-                        c3 = DENS(X1, Y1, Z1) - DENS(X1, Y1, Z0);
-
-                    }
-                    else
-                        if (ry >= rz && rz >= rx) {
-
-                            c1 = DENS(X1, Y1, Z1) - DENS(X0, Y1, Z1);
-                            c2 = DENS(X0, Y1, Z0) - c0;
-                            c3 = DENS(X0, Y1, Z1) - DENS(X0, Y1, Z0);
-
-                        }
-                        else
-                            if (rz >= ry && ry >= rx) {
-
-                                c1 = DENS(X1, Y1, Z1) - DENS(X0, Y1, Z1);
-                                c2 = DENS(X0, Y1, Z1) - DENS(X0, Y0, Z1);
-                                c3 = DENS(X0, Y0, Z1) - c0;
-
-                            }
-                            else  {
-                                c1 = c2 = c3 = 0;
-                            }
-
-        Rest = c1 * rx + c2 * ry + c3 * rz + 0x8001;
-
-        Tmp2[OutChan] = (cmsUInt16Number) c0 + ((Rest + (Rest >> 16)) >> 16);
+        StoreChannels(Output, Eval4InputsSSE2(T, K1, rk, O, w, 3), 3);
+        return;
     }
 
+#endif
 
+    for (; TotalOut; TotalOut--) {
 
-    for (i=0; i < p16 -> nOutputs; i++) {
-        Output[i] = LinearInterp(rk, Tmp1[i], Tmp2[i]);
+        *Output++ = LinearInterp((cmsS15Fixed16Number) rk, Tetrahedron(T, O, w), Tetrahedron(T + K1, O, w));
+        T++;
     }
 }
-#undef DENS
+
+
+// Same as Eval4Inputs(), for many pixels of 4 bytes on input and 3 bytes on output. Bytes have only 256 possible positions
+// on each axis, so all of them are precomputed.
+typedef struct {
+
+    cmsContext ContextID;
+
+    const cmsInterpParams* Params;
+
+    cmsUInt32Number Node[4][256];   // Offset of the node
+    cmsUInt64Number Axis[4][256];   // As returned by AXIS()
+
+} Eval4BytesData;
+
+
+static
+void Eval4Bytes(const cmsUInt8Number* In, cmsUInt8Number* Out, cmsUInt32Number nPixels, const void* D)
+{
+    const Eval4BytesData* p = (const Eval4BytesData*) D;
+    const cmsUInt16Number* Table = (cmsUInt16Number*) p -> Params -> Table;
+    cmsUInt32Number O[4], w[4];
+
+    for (; nPixels > 0; nPixels--) {
+
+        const cmsUInt16Number* T = Table + p -> Node[0][In[0]] + p -> Node[1][In[1]] + p -> Node[2][In[2]] + p -> Node[3][In[3]];
+        const cmsUInt64Number  k = p -> Axis[0][In[0]];
+        const cmsUInt32Number K1 = (cmsUInt32Number) k;
+
+        SelectTetrahedron(p -> Axis[1][In[1]], p -> Axis[2][In[2]], p -> Axis[3][In[3]], O, w);
+
+#ifdef CMS_USE_SSE2_INTERPOLATION
+        {
+            __m128i v = Eval4InputsSSE2(T, K1, AXIS_REST(k), O, w, 3);
+            int c;
+
+            // This is FROM_16_TO_8()
+            v = _mm_srli_epi16(_mm_add_epi16(_mm_mulhi_epu16(v, _mm_set1_epi16((short) 65281)), _mm_set1_epi16(128)), 8);
+            c = _mm_cvtsi128_si32(_mm_packus_epi16(v, v));
+
+            Out[0] = (cmsUInt8Number) c;
+            Out[1] = (cmsUInt8Number) (c >> 8);
+            Out[2] = (cmsUInt8Number) (c >> 16);
+        }
+#else
+        {
+            cmsUInt16Number v[3];
+            int i;
+
+            for (i=0; i < 3; i++, T++)
+                v[i] = LinearInterp((cmsS15Fixed16Number) AXIS_REST(k), Tetrahedron(T, O, w), Tetrahedron(T + K1, O, w));
+
+            Out[0] = FROM_16_TO_8(v[0]);
+            Out[1] = FROM_16_TO_8(v[1]);
+            Out[2] = FROM_16_TO_8(v[2]);
+        }
+#endif
+
+        In  += 4;
+        Out += 3;
+    }
+}
+
+// Used on 8 bits formats that are not just consecutive bytes, or if the formatters are changed after creating the transform
+static
+void Eval4Bytes16(CMSREGISTER const cmsUInt16Number Input[],
+                  CMSREGISTER cmsUInt16Number Output[],
+                  CMSREGISTER const void* D)
+{
+    const Eval4BytesData* p = (const Eval4BytesData*) D;
+
+    Eval4Inputs(Input, Output, p -> Params);
+}
+
+static
+void Eval4BytesFree(cmsContext ContextID, void* Data)
+{
+    _cmsFree(ContextID, Data);
+}
+
+// Params belong to the CLUT stage, and that is the case of the interpolation parameters in a duplicated pipeline as well
+static
+void* Eval4BytesDup(cmsContext ContextID, const void* Data)
+{
+    return _cmsDupMem(ContextID, Data, sizeof(Eval4BytesData));
+}
+
+// Setup the evaluator above on a pipeline that is just a CLUT. Returns FALSE if not suitable.
+cmsBool _cmsSetEval4Bytes(cmsPipeline* Lut, const cmsInterpParams* Params)
+{
+    Eval4BytesData* p;
+    cmsUInt32Number i, v, fixed;
+
+    if (Params -> Interpolation.Lerp16 != Eval4Inputs || Params -> nOutputs != 3) return FALSE;
+
+    p = (Eval4BytesData*) _cmsMalloc(Params -> ContextID, sizeof(Eval4BytesData));
+    if (p == NULL) return FALSE;
+
+    p -> ContextID = Params -> ContextID;
+    p -> Params    = Params;
+
+    for (i=0; i < 4; i++) {
+        for (v=0; v < 256; v++) {
+
+            fixed = ToFixedDomain(FROM_8_TO_16(v), Params -> Domain[i]);
+
+            p -> Node[i][v] = Params -> opta[3-i] * FIXED_TO_INT(fixed);
+            p -> Axis[i][v] = AXIS(fixed, Params -> opta[3-i]);
+        }
+    }
+
+    _cmsPipelineSetOptimizationParameters(Lut, Eval4Bytes16, (void*) p, Eval4BytesFree, Eval4BytesDup);
+    Lut -> EvalBytesFn = Eval4Bytes;
+    return TRUE;
+}
 
 
 // For more that 3 inputs (i.e., CMYK)

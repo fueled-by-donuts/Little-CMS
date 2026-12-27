@@ -1374,6 +1374,304 @@ void _LUTevalFloat(const cmsFloat32Number In[], cmsFloat32Number Out[], const vo
 }
 
 
+// Evaluation of a block of points, by channels. Most stages are way faster when evaluated this way.
+#define POINTS_IN_BLOCK  64
+
+typedef cmsFloat32Number _cmsBlock[cmsMAXCHANNELS][POINTS_IN_BLOCK];
+
+// Same operations as EvaluateMatrix(). Adding 0.0 matters if all products are -0.0
+static
+void EvaluateMatrixBlock(_cmsBlock In, _cmsBlock Out, cmsUInt32Number nPoints, const cmsStage *mpe)
+{
+    const _cmsStageMatrixData* Data = (const _cmsStageMatrixData*) mpe ->Data;
+    const cmsFloat64Number* Row = Data ->Double;
+    cmsFloat64Number Tmp[POINTS_IN_BLOCK];
+    cmsUInt32Number i, j, k;
+
+    for (i=0; i < mpe ->OutputChannels; i++) {
+
+        if (mpe ->InputChannels == 3) {
+
+            for (k=0; k < nPoints; k++)
+                Tmp[k] = 0.0 + In[0][k] * Row[0] + In[1][k] * Row[1] + In[2][k] * Row[2];
+        }
+        else {
+
+            for (k=0; k < nPoints; k++)
+                Tmp[k] = 0;
+
+            for (j=0; j < mpe ->InputChannels; j++) {
+                for (k=0; k < nPoints; k++)
+                    Tmp[k] += In[j][k] * Row[j];
+            }
+        }
+
+        if (Data ->Offset != NULL) {
+            for (k=0; k < nPoints; k++)
+                Tmp[k] += Data ->Offset[i];
+        }
+
+        for (k=0; k < nPoints; k++)
+            Out[i][k] = (cmsFloat32Number) Tmp[k];
+
+        Row += mpe ->InputChannels;
+    }
+}
+
+// Same operations as EvaluateLab2XYZ()
+static
+void EvaluateLab2XYZBlock(_cmsBlock In, _cmsBlock Out, cmsUInt32Number nPoints)
+{
+    const cmsCIEXYZ* White = cmsD50_XYZ();
+    const cmsFloat64Number XYZadj = MAX_ENCODEABLE_XYZ;
+    const cmsFloat64Number Limit = (24.0/116.0);
+    cmsFloat64Number f[3][POINTS_IN_BLOCK];
+    cmsUInt32Number i, k;
+
+    for (k=0; k < nPoints; k++) {
+
+        cmsFloat64Number L = In[0][k] * 100.0;
+        cmsFloat64Number a = In[1][k] * 255.0 - 128.0;
+        cmsFloat64Number b = In[2][k] * 255.0 - 128.0;
+        cmsFloat64Number y = (L + 16.0) / 116.0;
+
+        f[0][k] = y + 0.002 * a;
+        f[1][k] = y;
+        f[2][k] = y - 0.005 * b;
+    }
+
+    for (i=0; i < 3; i++) {
+
+        cmsFloat64Number w = (i == 0) ? White ->X : ((i == 1) ? White ->Y : White ->Z);
+
+        for (k=0; k < nPoints; k++) {
+
+            cmsFloat64Number t = f[i][k];
+            cmsFloat64Number Line = (108.0/841.0) * (t - (16.0/116.0));
+            cmsFloat64Number Cube = t * t * t;
+
+            Out[i][k] = (cmsFloat32Number) ((t <= Limit ? Line : Cube) * w / XYZadj);
+        }
+    }
+}
+
+static
+void EvaluateStageBlock(_cmsBlock In, _cmsBlock Out, cmsUInt32Number nPoints, const cmsStage *mpe)
+{
+    cmsUInt32Number i, k;
+
+    if (mpe ->EvalPtr == EvaluateCurves) {
+
+        cmsToneCurve** Curves = _cmsStageGetPtrToCurveSet(mpe);
+
+        for (i=0; i < mpe ->OutputChannels; i++)
+            _cmsEvalToneCurveFloatLine(Curves[i], In[i], Out[i], nPoints);
+    }
+    else
+    if (mpe ->EvalPtr == EvaluateMatrix) {
+
+        EvaluateMatrixBlock(In, Out, nPoints, mpe);
+    }
+    else
+    if (mpe ->EvalPtr == EvaluateLab2XYZ) {
+
+        EvaluateLab2XYZBlock(In, Out, nPoints);
+    }
+    else {
+
+        // The other ones go point by point
+        cmsFloat32Number PtIn[cmsMAXCHANNELS], PtOut[cmsMAXCHANNELS];
+
+        for (k=0; k < nPoints; k++) {
+
+            for (i=0; i < mpe ->InputChannels; i++)
+                PtIn[i] = In[i][k];
+
+            mpe ->EvalPtr(PtIn, PtOut, mpe);
+
+            for (i=0; i < mpe ->OutputChannels; i++)
+                Out[i][k] = PtOut[i];
+        }
+    }
+}
+
+// Is this one of the stages of the library? Those give same results no matter in which order the points are evaluated.
+static
+cmsBool IsOwnStage(const cmsStage* mpe)
+{
+    return mpe ->EvalPtr == EvaluateCurves || mpe ->EvalPtr == EvaluateMatrix ||
+           mpe ->EvalPtr == EvaluateCLUTfloatIn16 || mpe ->EvalPtr == EvaluateCLUTfloat ||
+           mpe ->EvalPtr == EvaluateLab2XYZ || mpe ->EvalPtr == EvaluateXYZ2Lab ||
+           mpe ->EvalPtr == EvaluateIdentity || mpe ->EvalPtr == Clipper;
+}
+
+// Fills a 16 bits CLUT with the results of a pipeline, given in floating point. Results are same as calling
+// cmsStageSampleCLut16bit() with a sampler that evaluates the pipeline, but each stage goes across many points before the
+// next one is evaluated. Returns FALSE if not suitable, and the CLUT is not touched in this case.
+cmsBool _cmsStageSampleCLutByPipeline(cmsStage* CLUT, const cmsPipeline* Lut)
+{
+    const _cmsStageCLutData* Data = (_cmsStageCLutData*) CLUT ->Data;
+    const cmsUInt32Number* nSamples = Data ->Params ->nSamples;
+    cmsUInt32Number nInputs  = Data ->Params ->nInputs;
+    cmsUInt32Number nOutputs = Data ->Params ->nOutputs;
+    cmsUInt32Number nTotalPoints, nPoints, i, k, t;
+    cmsUInt32Number nCurves = 0;
+    cmsUInt32Number Node[MAX_INPUT_DIMENSIONS];
+    cmsFloat32Number* Axis[MAX_INPUT_DIMENSIONS];
+    cmsUInt16Number* Axis16[MAX_INPUT_DIMENSIONS];
+    cmsFloat32Number* AxisValues;
+    cmsUInt16Number* AxisValues16;
+    cmsUInt16Number* Table = Data ->Tab.T;
+    const cmsStage* First = Lut ->Elements;
+    const cmsStage* Last = NULL;
+    const cmsStage* mpe;
+    const cmsInterpParams* Grid = NULL;
+    _cmsToneCurveTo16* To16[cmsMAXCHANNELS];
+    cmsUInt16Number In16[MAX_INPUT_DIMENSIONS], Out16[cmsMAXCHANNELS], Words[POINTS_IN_BLOCK];
+    _cmsBlock Storage[2];
+    cmsBool rc = FALSE;
+
+    if (CMS_INEXACT_FP) return FALSE;
+
+    if (nInputs != Lut ->InputChannels || nOutputs != Lut ->OutputChannels) return FALSE;
+
+    // Make sure all fits
+    i = nInputs;
+    for (mpe = First; mpe != NULL; mpe = mpe ->Next) {
+        if (mpe ->InputChannels != i || mpe ->OutputChannels > cmsMAXCHANNELS || !IsOwnStage(mpe)) return FALSE;
+        i = mpe ->OutputChannels;
+    }
+    if (i != nOutputs) return FALSE;
+
+    nTotalPoints = CubeSize(nSamples, nInputs);
+    if (nTotalPoints == 0) return FALSE;
+
+    // Coordinates of the nodes on each axis
+    for (t=0, k=0; t < nInputs; t++)
+        k += nSamples[t];
+
+    AxisValues   = (cmsFloat32Number*) _cmsCalloc(CLUT ->ContextID, k, sizeof(cmsFloat32Number));
+    AxisValues16 = (cmsUInt16Number*) _cmsCalloc(CLUT ->ContextID, k, sizeof(cmsUInt16Number));
+    if (AxisValues == NULL || AxisValues16 == NULL) goto Done;
+
+    for (t=0, k=0; t < nInputs; t++) {
+
+        Node[t]   = 0;
+        Axis[t]   = AxisValues + k;
+        Axis16[t] = AxisValues16 + k;
+        k += nSamples[t];
+
+        for (i=0; i < nSamples[t]; i++)
+            Axis[t][i] = (cmsFloat32Number) (_cmsQuantizeVal(i, nSamples[t]) / 65535.0);
+    }
+
+    // Curves on the input are only needed once per coordinate
+    if (First != NULL && First ->EvalPtr == EvaluateCurves) {
+
+        for (t=0; t < nInputs; t++)
+            _cmsEvalToneCurveFloatLine(_cmsStageGetPtrToCurveSet(First)[t], Axis[t], Axis[t], nSamples[t]);
+
+        First = First ->Next;
+    }
+
+    // And if a 16 bits CLUT comes next, same goes for the conversion to 16 bits
+    if (First != NULL && First ->EvalPtr == EvaluateCLUTfloatIn16) {
+
+        FromFloatTo16(AxisValues, AxisValues16, k);
+
+        Grid  = ((_cmsStageCLutData*) First ->Data) ->Params;
+        First = First ->Next;
+    }
+
+    // Curves on the output can be evaluated directly to 16 bits
+    for (mpe = First; mpe != NULL && mpe ->Next != NULL; mpe = mpe ->Next);
+
+    if (mpe != NULL && mpe ->EvalPtr == EvaluateCurves) {
+
+        cmsToneCurve** Curves = _cmsStageGetPtrToCurveSet(mpe);
+
+        for (Last = mpe; nCurves < nOutputs; nCurves++) {
+
+            for (i=0; i < nCurves; i++)
+                if (_cmsIsSameToneCurve(Curves[i], Curves[nCurves])) break;
+
+            To16[nCurves] = i < nCurves ? To16[i] : _cmsToneCurveTo16Alloc(CLUT ->ContextID, Curves[nCurves], 2048);
+            if (To16[nCurves] == NULL) goto Done;
+        }
+    }
+
+    for (; nTotalPoints > 0; nTotalPoints -= nPoints) {
+
+        int Phase = 0;
+
+        nPoints = nTotalPoints < POINTS_IN_BLOCK ? nTotalPoints : POINTS_IN_BLOCK;
+
+        for (k=0; k < nPoints; k++) {
+
+            if (Grid != NULL) {
+
+                for (t=0; t < nInputs; t++)
+                    In16[t] = Axis16[t][Node[t]];
+
+                Grid ->Interpolation.Lerp16(In16, Out16, Grid);
+
+                for (i=0; i < Grid ->nOutputs; i++)
+                    Storage[0][i][k] = (cmsFloat32Number) Out16[i] / 65535.0F;
+            }
+            else {
+
+                for (t=0; t < nInputs; t++)
+                    Storage[0][t][k] = Axis[t][Node[t]];
+            }
+
+            // Next node, last axis goes first
+            for (t = nInputs; t > 0; t--) {
+
+                if (++Node[t-1] < nSamples[t-1]) break;
+                Node[t-1] = 0;
+            }
+        }
+
+        for (mpe = First; mpe != Last; mpe = mpe ->Next) {
+
+            EvaluateStageBlock(Storage[Phase], Storage[Phase ^ 1], nPoints, mpe);
+            Phase ^= 1;
+        }
+
+        for (i=0; i < nOutputs; i++) {
+
+            if (Last != NULL)
+                _cmsToneCurveTo16Eval(To16[i], Storage[Phase][i], Words, nPoints);
+            else
+                FromFloatTo16(Storage[Phase][i], Words, nPoints);
+
+            for (k=0; k < nPoints; k++)
+                Table[k * nOutputs + i] = Words[k];
+        }
+
+        Table += nPoints * nOutputs;
+    }
+
+    rc = TRUE;
+
+Done:
+    while (nCurves > 0) {
+
+        nCurves--;
+
+        // Same curves are shared
+        for (i=0; i < nCurves; i++)
+            if (To16[i] == To16[nCurves]) break;
+
+        if (i == nCurves) _cmsToneCurveTo16Free(To16[nCurves]);
+    }
+
+    if (AxisValues != NULL) _cmsFree(CLUT ->ContextID, AxisValues);
+    if (AxisValues16 != NULL) _cmsFree(CLUT ->ContextID, AxisValues16);
+    return rc;
+}
+
+
 // LUT Creation & Destruction
 cmsPipeline* CMSEXPORT cmsPipelineAlloc(cmsContext ContextID, cmsUInt32Number InputChannels, cmsUInt32Number OutputChannels)
 {
@@ -1498,6 +1796,7 @@ cmsPipeline* CMSEXPORT cmsPipelineDup(const cmsPipeline* lut)
 
     NewLUT ->Eval16Fn    = lut ->Eval16Fn;
     NewLUT ->EvalFloatFn = lut ->EvalFloatFn;
+    NewLUT ->EvalBytesFn = lut ->EvalBytesFn;
     NewLUT ->DupDataFn   = lut ->DupDataFn;
     NewLUT ->FreeDataFn  = lut ->FreeDataFn;
 
@@ -1680,6 +1979,7 @@ void CMSEXPORT _cmsPipelineSetOptimizationParameters(cmsPipeline* Lut,
 {
 
     Lut ->Eval16Fn = Eval16;
+    Lut ->EvalBytesFn = NULL;
     Lut ->DupDataFn = DupPrivateDataFn;
     Lut ->FreeDataFn = FreePrivateDataFn;
     Lut ->Data = PrivateData;
