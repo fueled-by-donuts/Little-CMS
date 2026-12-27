@@ -1614,11 +1614,11 @@ void MatShaperEvalBytes(const cmsUInt8Number* In, cmsUInt8Number* Out, cmsUInt32
 
 // This table converts from 8 bits to 1.14 after applying the curve, and then multiplies by a column of the matrix.
 static
-void FillFirstShaper(cmsS1Fixed14Number Table[256][4], cmsToneCurve* Curve, const cmsMAT3* Mat, int Column)
+void FillFirstShaper(cmsS1Fixed14Number Table[256][4], cmsToneCurve* Curve, cmsS1Fixed14Number Mat[3][3], int Column)
 {
     int i, j;
     cmsFloat32Number R[256], y[256];
-    cmsS1Fixed14Number v, m;
+    cmsS1Fixed14Number v;
 
     for (i=0; i < 256; i++)
         R[i] = (cmsFloat32Number) (i / 255.0);
@@ -1635,12 +1635,9 @@ void FillFirstShaper(cmsS1Fixed14Number Table[256][4], cmsToneCurve* Curve, cons
         else
             v = 0x7fffffff;
 
-        // Convert matrix to nFixed14. Note that those values may take more than 16 bits, and the product may overflow
-        for (j=0; j < 3; j++) {
-
-            m = DOUBLE_TO_1FIXED14(Mat->v[j].n[Column]);
-            Table[i][j] = (cmsS1Fixed14Number) ((cmsUInt32Number) m * (cmsUInt32Number) v);
-        }
+        // The product may overflow
+        for (j=0; j < 3; j++)
+            Table[i][j] = (cmsS1Fixed14Number) ((cmsUInt32Number) Mat[j][Column] * (cmsUInt32Number) v);
 
         Table[i][3] = 0;
     }
@@ -1692,6 +1689,7 @@ cmsBool SetMatShaper(cmsPipeline* Dest, cmsToneCurve* Curve1[3], cmsMAT3* Mat, c
     MatShaper8Data* p;
     cmsUInt32Number i, j;
     cmsBool Is8Bits = _cmsFormatterIs8bit(*OutputFormat);
+    cmsS1Fixed14Number Mat14[3][3];
 
     // Allocate a big chuck of memory to store precomputed tables
     p = (MatShaper8Data*) _cmsMalloc(Dest ->ContextID, sizeof(MatShaper8Data));
@@ -1699,10 +1697,17 @@ cmsBool SetMatShaper(cmsPipeline* Dest, cmsToneCurve* Curve1[3], cmsMAT3* Mat, c
 
     p -> ContextID = Dest -> ContextID;
 
+    // Convert matrix to nFixed14. Note that those values may take more than 16 bits
+    for (i=0; i < 3; i++) {
+        for (j=0; j < 3; j++) {
+            Mat14[i][j] = DOUBLE_TO_1FIXED14(Mat->v[i].n[j]);
+        }
+    }
+
     // Precompute tables
-    FillFirstShaper(p ->Shaper1R, Curve1[0], Mat, 0);
-    FillFirstShaper(p ->Shaper1G, Curve1[1], Mat, 1);
-    FillFirstShaper(p ->Shaper1B, Curve1[2], Mat, 2);
+    FillFirstShaper(p ->Shaper1R, Curve1[0], Mat14, 0);
+    FillFirstShaper(p ->Shaper1G, Curve1[1], Mat14, 1);
+    FillFirstShaper(p ->Shaper1B, Curve1[2], Mat14, 2);
 
     for (i=0; i < 3; i++) {
 
