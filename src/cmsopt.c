@@ -1627,6 +1627,9 @@ void FillFirstShaper(cmsS1Fixed14Number Table[256][4], cmsToneCurve* Curve, cons
 
     for (i=0; i < 256; i++) {
 
+        if (y[i] < -131072.0)
+            v = -0x7fffffff - 1;
+        else
         if (y[i] < 131072.0)
             v = DOUBLE_TO_1FIXED14(y[i]);
         else

@@ -814,37 +814,43 @@ cmsINLINE void MulWeight(__m128i v, cmsUInt32Number w, __m128i* lo, __m128i* hi)
 }
 
 // Interpolate 8 words inside a tetrahedron, same operations as in the C code
-cmsINLINE __m128i TetrahedronSSE2(__m128i n0, __m128i n1, __m128i n2, __m128i n3, const cmsUInt32Number w[4])
+cmsINLINE __m128i TetrahedronSSE2(const __m128i n[4], const cmsUInt32Number w[4])
 {
     __m128i lo = _mm_set1_epi32(0x8001);
     __m128i hi = lo;
     __m128i l, h;
 
-    MulWeight(n1, w[1], &l, &h);
+    MulWeight(n[1], w[1], &l, &h);
     lo = _mm_add_epi32(lo, l);
     hi = _mm_add_epi32(hi, h);
-    MulWeight(n2, w[2], &l, &h);
+    MulWeight(n[2], w[2], &l, &h);
     lo = _mm_add_epi32(lo, l);
     hi = _mm_add_epi32(hi, h);
-    MulWeight(n3, w[3], &l, &h);
+    MulWeight(n[3], w[3], &l, &h);
     lo = _mm_add_epi32(lo, l);
     hi = _mm_add_epi32(hi, h);
-    MulWeight(n0, w[0], &l, &h);
+    MulWeight(n[0], w[0], &l, &h);
     lo = _mm_sub_epi32(lo, l);
     hi = _mm_sub_epi32(hi, h);
 
     lo = _mm_srai_epi32(_mm_add_epi32(lo, _mm_srai_epi32(lo, 16)), 16);
     hi = _mm_srai_epi32(_mm_add_epi32(hi, _mm_srai_epi32(hi, 16)), 16);
 
-    return _mm_add_epi16(n0, _mm_packs_epi32(lo, hi));
+    return _mm_add_epi16(n[0], _mm_packs_epi32(lo, hi));
 }
 
 // Tetrahedral interpolation on 3 or 4 channels
 cmsINLINE void TetrahedralSSE2(const cmsUInt16Number* T, cmsUInt16Number* Output,
                                const cmsUInt32Number O[4], const cmsUInt32Number w[4], int nChan)
 {
-    StoreChannels(Output, TetrahedronSSE2(LoadChannels(T, nChan), LoadChannels(T + O[1], nChan),
-                                          LoadChannels(T + O[2], nChan), LoadChannels(T + O[3], nChan), w), nChan);
+    __m128i n[4];
+
+    n[0] = LoadChannels(T, nChan);
+    n[1] = LoadChannels(T + O[1], nChan);
+    n[2] = LoadChannels(T + O[2], nChan);
+    n[3] = LoadChannels(T + O[3], nChan);
+
+    StoreChannels(Output, TetrahedronSSE2(n, w), nChan);
 }
 
 // Same, on both sides of the first axis at once, which are K1 entries apart, and then the linear interpolation
@@ -857,7 +863,7 @@ cmsINLINE __m128i Eval4InputsSSE2(const cmsUInt16Number* T, cmsUInt32Number K1, 
     for (i=0; i < 4; i++)
         n[i] = _mm_unpacklo_epi64(LoadChannels(T + O[i], nChan), LoadChannels(T + K1 + O[i], nChan));
 
-    v = TetrahedronSSE2(n[0], n[1], n[2], n[3], w);
+    v = TetrahedronSSE2(n, w);
 
     MulWeight(v, rk, &l, &h);
     h = _mm_add_epi32(_mm_sub_epi32(h, l), _mm_set1_epi32(0x8000));
@@ -1017,7 +1023,7 @@ void Eval4Bytes(const cmsUInt8Number* In, cmsUInt8Number* Out, cmsUInt32Number n
     }
 }
 
-// Used if the formatters are changed after creating the transform
+// Used on 8 bits formats that are not just consecutive bytes, or if the formatters are changed after creating the transform
 static
 void Eval4Bytes16(CMSREGISTER const cmsUInt16Number Input[],
                   CMSREGISTER cmsUInt16Number Output[],
@@ -1034,6 +1040,7 @@ void Eval4BytesFree(cmsContext ContextID, void* Data)
     _cmsFree(ContextID, Data);
 }
 
+// Params belong to the CLUT stage, and that is the case of the interpolation parameters in a duplicated pipeline as well
 static
 void* Eval4BytesDup(cmsContext ContextID, const void* Data)
 {

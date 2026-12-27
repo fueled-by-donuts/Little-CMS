@@ -1379,7 +1379,7 @@ void _LUTevalFloat(const cmsFloat32Number In[], cmsFloat32Number Out[], const vo
 
 typedef cmsFloat32Number _cmsBlock[cmsMAXCHANNELS][POINTS_IN_BLOCK];
 
-// Same operations as EvaluateMatrix()
+// Same operations as EvaluateMatrix(). Adding 0.0 matters if all products are -0.0
 static
 void EvaluateMatrixBlock(_cmsBlock In, _cmsBlock Out, cmsUInt32Number nPoints, const cmsStage *mpe)
 {
@@ -1479,7 +1479,7 @@ void EvaluateStageBlock(_cmsBlock In, _cmsBlock Out, cmsUInt32Number nPoints, co
     }
     else {
 
-        // Anything else goes point by point
+        // The other ones go point by point
         cmsFloat32Number PtIn[cmsMAXCHANNELS], PtOut[cmsMAXCHANNELS];
 
         for (k=0; k < nPoints; k++) {
@@ -1495,9 +1495,19 @@ void EvaluateStageBlock(_cmsBlock In, _cmsBlock Out, cmsUInt32Number nPoints, co
     }
 }
 
-// Fills a 16 bits CLUT with the results of a pipeline, given in floating point. This is same as calling
-// cmsStageSampleCLut16bit() with a sampler that evaluates the pipeline. Returns FALSE if not suitable, and the CLUT is
-// not touched in this case.
+// Is this one of the stages of the library? Those give same results no matter in which order the points are evaluated.
+static
+cmsBool IsOwnStage(const cmsStage* mpe)
+{
+    return mpe ->EvalPtr == EvaluateCurves || mpe ->EvalPtr == EvaluateMatrix ||
+           mpe ->EvalPtr == EvaluateCLUTfloatIn16 || mpe ->EvalPtr == EvaluateCLUTfloat ||
+           mpe ->EvalPtr == EvaluateLab2XYZ || mpe ->EvalPtr == EvaluateXYZ2Lab ||
+           mpe ->EvalPtr == EvaluateIdentity || mpe ->EvalPtr == Clipper;
+}
+
+// Fills a 16 bits CLUT with the results of a pipeline, given in floating point. Results are same as calling
+// cmsStageSampleCLut16bit() with a sampler that evaluates the pipeline, but each stage goes across many points before the
+// next one is evaluated. Returns FALSE if not suitable, and the CLUT is not touched in this case.
 cmsBool _cmsStageSampleCLutByPipeline(cmsStage* CLUT, const cmsPipeline* Lut)
 {
     const _cmsStageCLutData* Data = (_cmsStageCLutData*) CLUT ->Data;
@@ -1521,12 +1531,14 @@ cmsBool _cmsStageSampleCLutByPipeline(cmsStage* CLUT, const cmsPipeline* Lut)
     _cmsBlock Storage[2];
     cmsBool rc = FALSE;
 
+    if (CMS_INEXACT_FP) return FALSE;
+
     if (nInputs != Lut ->InputChannels || nOutputs != Lut ->OutputChannels) return FALSE;
 
     // Make sure all fits
     i = nInputs;
     for (mpe = First; mpe != NULL; mpe = mpe ->Next) {
-        if (mpe ->InputChannels != i || mpe ->OutputChannels > cmsMAXCHANNELS) return FALSE;
+        if (mpe ->InputChannels != i || mpe ->OutputChannels > cmsMAXCHANNELS || !IsOwnStage(mpe)) return FALSE;
         i = mpe ->OutputChannels;
     }
     if (i != nOutputs) return FALSE;

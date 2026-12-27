@@ -788,10 +788,12 @@ void SetupPowerCurve(_cmsPowerCurve* p, const cmsToneCurve* Curve)
     p ->Curve   = Curve;
     p ->IsPower = FALSE;
 
+    if (CMS_INEXACT_FP) return;
+
     if (Curve ->nSegments != 1 || Curve ->Evals[0] != DefaultEvalParametricFn) return;
 
-    // Has to cover 0..1.0
-    if (!(Curve ->Segments[0].x0 < 0 && Curve ->Segments[0].x1 >= 1.0)) return;
+    // Has to cover 0..1.0, and start on a finite value
+    if (!(Curve ->Segments[0].x0 >= MINUS_INF && Curve ->Segments[0].x0 < 0 && Curve ->Segments[0].x1 >= 1.0)) return;
 
     Params = Curve ->Segments[0].Params;
 
@@ -844,7 +846,8 @@ void SetupPowerCurve(_cmsPowerCurve* p, const cmsToneCurve* Curve)
     p ->IsPower = TRUE;
 }
 
-// Same result as EvalSegmentedFn(), which is used when the operation is not just a power or a line.
+// Same result as EvalSegmentedFn() on the curve given to SetupPowerCurve(). That function is called when the operation is
+// not just a power or a line.
 cmsINLINE cmsFloat64Number EvalPowerCurve(const _cmsPowerCurve* p, cmsFloat64Number R)
 {
     if (p ->IsPower && R >= p ->From && R <= p ->To) {
@@ -896,6 +899,9 @@ cmsFloat64Number ComputeKnot(const _cmsToneCurveTo16* t, cmsUInt32Number n, cmsF
 
     y = pow(e, G);
     s = p ->A / t ->nIntervals / e;
+
+    // Too close to where the power vanishes. Bound below would overflow
+    if (!(fabs(s) < 1E50)) return PLUS_INF;
 
     Knot[0] = (y - p ->C) / p ->D * 65535.0;
     Knot[1] = (y * G * s) / p ->D * 65535.0;
@@ -982,24 +988,28 @@ cmsINLINE int InterpolateTo16(const _cmsToneCurveTo16* t, cmsFloat64Number R)
     return -1;
 }
 
-// Check whatever two curves are the same. May return FALSE if not sure.
+// Check whether two curves are the same, that is, same table and interpolation or same built-in function. Returns FALSE on
+// anything else, even if the curves happen to give same results.
 cmsBool _cmsIsSameToneCurve(const cmsToneCurve* a, const cmsToneCurve* b)
 {
-    _cmsPowerCurve pa, pb;
+    const cmsCurveSegment *sa, *sb;
 
     if (a == b) return TRUE;
+    if (a ->nSegments != b ->nSegments) return FALSE;
 
-    if (a ->nSegments == 0 && b ->nSegments == 0)
+    if (a ->nSegments == 0)
         return a ->nEntries == b ->nEntries &&
+               a ->InterpParams ->Interpolation.Lerp16 == b ->InterpParams ->Interpolation.Lerp16 &&
                memcmp(a ->Table16, b ->Table16, a ->nEntries * sizeof(cmsUInt16Number)) == 0;
 
-    SetupPowerCurve(&pa, a);
-    SetupPowerCurve(&pb, b);
+    if (a ->nSegments != 1 || a ->Evals[0] != DefaultEvalParametricFn || b ->Evals[0] != DefaultEvalParametricFn) return FALSE;
 
-    return pa.IsPower && pb.IsPower &&
-           pa.From == pb.From && pa.To == pb.To && pa.Break == pb.Break &&
-           pa.A == pb.A && pa.B == pb.B && pa.G == pb.G && pa.C == pb.C && pa.D == pb.D &&
-           pa.M == pb.M && pa.N == pb.N;
+    sa = a ->Segments;
+    sb = b ->Segments;
+
+    // Type 0 is a sampled segment
+    return sa ->Type != 0 && sa ->Type == sb ->Type && sa ->x0 == sb ->x0 && sa ->x1 == sb ->x1 &&
+           memcmp(sa ->Params, sb ->Params, sizeof(sa ->Params)) == 0;
 }
 
 // Access to estimated low-res table
@@ -1038,7 +1048,8 @@ cmsToneCurve* CMSEXPORT cmsBuildSegmentedToneCurve(cmsContext ContextID,
     cmsUInt32Number i;
     cmsFloat64Number R, Val;
     cmsToneCurve* g;
-    _cmsToneCurveTo16* To16;
+    _cmsPowerCurve Power;
+    _cmsToneCurveTo16* To16 = NULL;
     cmsUInt32Number nGridPoints = 4096;
 
     _cmsAssert(Segments != NULL);
@@ -1054,10 +1065,16 @@ cmsToneCurve* CMSEXPORT cmsBuildSegmentedToneCurve(cmsContext ContextID,
 
     // Once we have the floating point version, we can approximate a 16 bit table of 4096 entries
     // for performance reasons. This table would normally not be used except on 8/16 bits transforms.
-    To16 = _cmsToneCurveTo16Alloc(ContextID, g, 256);
-    if (To16 == NULL) {
-        cmsFreeToneCurve(g);
-        return NULL;
+    SetupPowerCurve(&Power, g);
+
+    // Linear curves only have two entries
+    if (nGridPoints > 256) {
+
+        To16 = _cmsToneCurveTo16Alloc(ContextID, g, 256);
+        if (To16 == NULL) {
+            cmsFreeToneCurve(g);
+            return NULL;
+        }
     }
 
     for (i = 0; i < nGridPoints; i++) {
@@ -1065,13 +1082,13 @@ cmsToneCurve* CMSEXPORT cmsBuildSegmentedToneCurve(cmsContext ContextID,
         int Word;
 
         R    = (cmsFloat64Number) i / (nGridPoints-1);
-        Word = InterpolateTo16(To16, R);
+        Word = To16 != NULL ? InterpolateTo16(To16, R) : -1;
 
         if (Word >= 0)
             g ->Table16[i] = (cmsUInt16Number) Word;
         else {
 
-            Val = EvalPowerCurve(&To16 ->Power, R);
+            Val = EvalPowerCurve(&Power, R);
 
             // Round and saturate
             g ->Table16[i] = _cmsQuickSaturateWord(Val * 65535.0);

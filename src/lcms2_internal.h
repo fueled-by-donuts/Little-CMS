@@ -944,6 +944,14 @@ cmsToneCurve**  _cmsStageGetPtrToCurveSet(const cmsStage* mpe);
 // Evaluates n values, same results as calling cmsEvalToneCurveFloat() on each one
 void _cmsEvalToneCurveFloatLine(const cmsToneCurve* Curve, const cmsFloat32Number In[], cmsFloat32Number Out[], cmsUInt32Number n);
 
+// Is the precision of floating point operations up to the compiler, as in x87 or -ffast-math? Then, evaluating a curve in a
+// different way may give a different result.
+#if defined(__FAST_MATH__) || (defined(__FLT_EVAL_METHOD__) && __FLT_EVAL_METHOD__ != 0)
+#   define CMS_INEXACT_FP 1
+#else
+#   define CMS_INEXACT_FP 0
+#endif
+
 // For a curve when only the result in 16 bits is needed
 typedef struct _cmsToneCurveTo16_struct _cmsToneCurveTo16;
 
